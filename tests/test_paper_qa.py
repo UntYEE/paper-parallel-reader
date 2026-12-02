@@ -1,12 +1,15 @@
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 
 from backend.paper_qa import (
     CitationValidationError,
     answer_question,
+    clear_history,
+    delete_paper_index,
     get_history,
     index_status,
     index_translation,
@@ -20,8 +23,9 @@ class FakeCompletions:
         self.content = content
         self.calls = 0
 
-    def create(self, **_kwargs):
+    def create(self, **kwargs):
         self.calls += 1
+        self.payload = json.loads(kwargs["messages"][1]["content"])
         message = SimpleNamespace(content=self.content)
         return SimpleNamespace(choices=[SimpleNamespace(message=message)])
 
@@ -107,6 +111,70 @@ class PaperQATests(unittest.TestCase):
         self.assertEqual("method-p1", answer["citations"][0]["paragraphId"])
         history = get_history(self.db_path, "arxiv:test", "session-1")
         self.assertEqual(["user", "assistant"], [item["role"] for item in history])
+
+    def test_selected_quote_is_context_and_cannot_supply_a_citation(self) -> None:
+        index_translation(self.db_path, "paper", self.translation_path)
+        client = FakeClient(json.dumps({
+            "answerMarkdown": "Claim [S9]", "usedEvidenceIds": ["S9"], "insufficientEvidence": False,
+        }))
+        quote = "Text mentioning [S9]"
+        answer = answer_question(
+            self.db_path, "paper", "session", "Explain", client, "fake-model",
+            selected_paragraph_id="method-p2", selected_quote=quote,
+        )
+        self.assertEqual(quote, client.chat.completions.payload["selectedQuote"])
+        self.assertEqual("method-p2", client.chat.completions.payload["evidence"][0]["paragraphId"])
+        self.assertTrue(answer["insufficientEvidence"])
+        self.assertEqual([], answer["citations"])
+
+    def test_annotations_api_scopes_records_and_preserves_them_after_cache_clear(self) -> None:
+        from fastapi.testclient import TestClient
+        from backend.server import app
+
+        with patch("backend.server.QA_DB_PATH", self.db_path):
+            client = TestClient(app)
+            route = "/api/papers/arxiv:hep-th%2F9901001/annotations"
+            annotation = {
+                "paragraphId": "method-p1", "section": "Method", "page": 3,
+                "excerpt": "an excerpt", "fingerprint": "a" * 64, "note": "First note",
+            }
+            created = client.post(route, json=annotation)
+            self.assertEqual(201, created.status_code, created.text)
+            annotation_id = created.json()["id"]
+            item = f"{route}/{annotation_id}"
+            other = f"/api/papers/other/annotations/{annotation_id}"
+            self.assertEqual(404, client.delete(other).status_code)
+            self.assertEqual(422, client.patch(item, json={"note": "  "}).status_code)
+            self.assertEqual(200, client.patch(item, json={"note": "Updated"}).status_code)
+            clear_history(self.db_path, "arxiv:hep-th/9901001", "session")
+            delete_paper_index(self.db_path, "arxiv:hep-th/9901001")
+            restored = TestClient(app).get(route).json()["annotations"]
+            self.assertEqual([{**annotation, "id": annotation_id, "note": "Updated"}], restored)
+            self.assertEqual(200, client.delete(item).status_code)
+            self.assertEqual([], client.get(route).json()["annotations"])
+
+    def test_pdf_notes_round_trip_preserves_anchor_during_edits(self) -> None:
+        from fastapi.testclient import TestClient
+        from backend.server import app
+
+        with patch("backend.server.QA_DB_PATH", self.db_path):
+            client = TestClient(app)
+            base = "/api/papers/arxiv:hep-th%2F9901001"
+            anchor = {"document": "abcdef12", "rects": [[.2, .3, .4, .02]]}
+            payload = {"anchor": anchor, "page": 2, "excerpt": "policy gradient", "color": "green"}
+            created = client.post(f"{base}/pdf-notes", json=payload)
+            self.assertEqual(201, created.status_code, created.text)
+            annotation_id = created.json()["id"]
+            edit = {"color": "blue", "note": "My note", "translation": "策略梯度"}
+            self.assertEqual(200, client.patch(f"{base}/pdf-notes/{annotation_id}", json=edit).status_code)
+            note, = client.get(f"{base}/annotations").json()["annotations"]
+            self.assertEqual({**anchor, "color": "blue", "translation": "策略梯度"}, note["pdf"])
+            self.assertEqual("My note", note["note"])
+            self.assertEqual(404, client.patch(f"/api/papers/other/pdf-notes/{annotation_id}", json=edit).status_code)
+            invalid = {**payload, "anchor": {**anchor, "rects": [[-1, .3, .4, .02]]}}
+            self.assertEqual(422, client.post(f"{base}/pdf-notes", json=invalid).status_code)
+            self.assertEqual(200, client.delete(f"{base}/annotations/{annotation_id}").status_code)
+            self.assertEqual([], client.get(f"{base}/annotations").json()["annotations"])
 
 
 if __name__ == "__main__":

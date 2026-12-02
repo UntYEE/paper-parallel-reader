@@ -2761,6 +2761,11 @@ def translate_chunk(
                 raise
             if is_non_retryable_api_error(error):
                 status_code = getattr(error, "status_code", "unknown")
+                if status_code == 401:
+                    raise NonRetryableTranslationError(
+                        "DeepSeek authentication failed (HTTP 401). Update DEEPSEEK_API_KEY "
+                        "for the configured API endpoint, then restart the backend."
+                    ) from None
                 raise NonRetryableTranslationError(
                     f"DeepSeek request cannot be retried (HTTP {status_code}): {error}"
                 ) from error

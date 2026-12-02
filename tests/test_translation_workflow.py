@@ -147,6 +147,15 @@ class TranslationWorkflowTests(unittest.TestCase):
 
         self.assertEqual(1, len(client.completions.calls))
 
+    def test_authentication_failure_explains_how_to_fix_the_key(self) -> None:
+        paragraph = Paragraph(id="p1", page=1, anchor="a", source="Readable prose.")
+        client = FakeClient([FakeStatusError(401)])
+
+        with self.assertRaisesRegex(NonRetryableTranslationError, "HTTP 401.*DEEPSEEK_API_KEY"):
+            translate_chunk(client, "deepseek-v4-flash", [paragraph], retries=5)
+
+        self.assertEqual(1, len(client.completions.calls))
+
     def test_formula_failure_retries_only_the_problem_paragraph(self) -> None:
         chunk = [
             Paragraph(id="p1", page=1, anchor="a", source="First paragraph."),

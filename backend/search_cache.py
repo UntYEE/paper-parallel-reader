@@ -25,7 +25,7 @@ def now() -> datetime:
 
 def cache_key(query: str, limit: int) -> str:
     normalized = re.sub(r"\s+", " ", query).strip().casefold()
-    return f"{normalized}|{int(limit)}"
+    return f"search-api-v1|{normalized}|{int(limit)}"
 
 
 def connect(path: Path) -> sqlite3.Connection:

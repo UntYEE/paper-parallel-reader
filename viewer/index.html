@@ -21,6 +21,7 @@
         </div>
       </div>
       <div class="actions">
+        <button id="library-toggle" class="quiet-button" type="button" aria-controls="paper-library" aria-expanded="false" title="显示或隐藏资料库">资料库</button>
         <button id="translation-focus-toggle" class="quiet-button" type="button" aria-pressed="false" title="只显示译文">专注</button>
         <button id="compact-toggle" class="quiet-button" type="button" aria-pressed="false" title="切换紧凑排版">紧凑</button>
         <button id="theme-toggle" class="quiet-button" type="button" aria-pressed="false" title="切换深色模式">深色</button>
@@ -31,6 +32,26 @@
     </header>
 
     <main class="shell">
+      <aside id="paper-library" class="paper-library" aria-label="已缓存论文" hidden>
+        <header class="library-heading">
+          <h2>资料库</h2>
+          <span id="library-count"></span>
+          <button id="library-collapse" class="quiet-button" type="button" aria-label="收起资料库" title="收起资料库">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect width="18" height="18" x="3" y="3" rx="2" />
+              <path d="M9 3v18m7-12-3 3 3 3" />
+            </svg>
+          </button>
+        </header>
+        <div class="library-controls">
+          <input id="library-search" type="search" aria-label="搜索已缓存论文" placeholder="标题或 arXiv ID" autocomplete="off" />
+        </div>
+        <div id="library-list" class="library-list" aria-label="已缓存论文"></div>
+        <footer class="library-footer">
+          <button id="library-refresh" class="quiet-button" type="button" title="刷新论文库" aria-label="刷新论文库">↻</button>
+          <button id="delete-cached-paper" class="quiet-button" type="button" title="删除当前论文的缓存">删除当前缓存</button>
+        </footer>
+      </aside>
       <section class="paper-pane" aria-label="paper original">
         <form class="toolbar" id="paper-form">
           <label class="toolbar-label" for="pdf-url">论文</label>
@@ -38,13 +59,36 @@
           <button class="primary-button" type="submit">检索</button>
           <label class="file-button" for="pdf-file">上传 PDF</label>
           <input id="pdf-file" type="file" accept="application/pdf" />
-          <select id="cached-paper-select" class="cached-paper-select" aria-label="已缓存论文" title="已缓存论文">
-            <option value="">正在读取已缓存论文...</option>
-          </select>
-          <button id="delete-cached-paper" class="quiet-button" type="button" title="删除该论文的本地 PDF、译文、资源与问答索引">删除缓存</button>
           <div id="paper-search-results" class="paper-search-results" hidden></div>
         </form>
+        <div class="pdf-external-tools" id="pdf-external-tools" hidden>
+          <button id="pdf-enable-annotations" type="button">载入 PDF 以批注</button>
+          <span id="pdf-external-status" role="status"></span>
+        </div>
         <iframe id="paper-frame" title="paper pdf"></iframe>
+        <div id="pdf-reader" class="pdf-reader" hidden>
+          <div class="pdf-reader-tools">
+            <button class="pdf-prev" type="button" title="上一页" aria-label="上一页">‹</button>
+            <input class="pdf-page-number" type="number" min="1" value="1" aria-label="PDF 页码" />
+            <span class="pdf-page-count"></span>
+            <button class="pdf-next" type="button" title="下一页" aria-label="下一页">›</button>
+            <select class="pdf-zoom" aria-label="PDF 缩放">
+              <option value="1">适合宽度</option><option value=".75">75%</option>
+              <option value="1.25">125%</option><option value="1.5">150%</option>
+              <option value="2">200%</option>
+            </select>
+            <a class="pdf-original" target="_blank" rel="noopener" title="打开原始 PDF" aria-label="打开原始 PDF">↗</a>
+          </div>
+          <div class="pdf-scroll">
+            <div class="pdf-status" role="status"></div>
+            <div class="pdf-note-status" role="status"></div>
+            <div class="pdf-sheet"></div>
+          </div>
+          <div class="pdf-selection selection-actions" role="group" aria-label="PDF 选中文字操作" hidden>
+            <button type="button">高亮与批注</button>
+            <button type="button" data-translate>翻译选词</button>
+          </div>
+        </div>
       </section>
 
       <section class="translation-pane" aria-label="paper translation">
@@ -125,7 +169,44 @@
           </label>
         </div>
 
+        <details id="annotations-panel" class="annotations-panel" hidden>
+          <summary>批注 <span id="annotation-count"></span></summary>
+          <div id="annotation-status" role="status"></div>
+          <div id="annotation-list"></div>
+        </details>
         <article id="translation-list" class="translation-list"></article>
+        <div id="selection-actions" class="selection-actions" role="group" aria-label="选中文字操作" hidden>
+          <button id="quote-selection" type="button">引用提问</button>
+          <button id="annotate-selection" type="button">添加批注</button>
+        </div>
+        <dialog id="annotation-editor" class="annotation-editor" aria-labelledby="annotation-title">
+          <form id="annotation-form">
+            <strong id="annotation-title">段落批注</strong>
+            <blockquote id="annotation-excerpt"></blockquote>
+            <div id="pdf-annotation-fields" hidden>
+              <fieldset class="annotation-colors">
+                <legend>高亮颜色</legend>
+                <label><input type="radio" name="highlight-color" value="yellow" aria-label="黄色" checked /><span data-color="yellow"></span></label>
+                <label><input type="radio" name="highlight-color" value="green" aria-label="绿色" /><span data-color="green"></span></label>
+                <label><input type="radio" name="highlight-color" value="blue" aria-label="蓝色" /><span data-color="blue"></span></label>
+                <label><input type="radio" name="highlight-color" value="pink" aria-label="粉色" /><span data-color="pink"></span></label>
+              </fieldset>
+              <div class="annotation-translation-head">
+                <label for="annotation-translation">中文译文</label>
+                <button id="translate-annotation" type="button">在线翻译</button>
+              </div>
+              <textarea id="annotation-translation" rows="2" maxlength="4000"></textarea>
+              <div id="annotation-translation-status" role="status"></div>
+            </div>
+            <label for="annotation-note">批注</label>
+            <textarea id="annotation-note" rows="4" maxlength="6000" required></textarea>
+            <div id="annotation-error" role="alert"></div>
+            <div class="annotation-actions">
+              <button id="annotation-cancel" type="button">取消</button>
+              <button class="primary-button" type="submit">保存</button>
+            </div>
+          </form>
+        </dialog>
 
         <button id="chat-toggle" class="chat-toggle" type="button" title="论文问答" aria-label="打开论文问答" aria-expanded="false"><span>问答</span></button>
         <aside id="chat-drawer" class="chat-drawer" aria-label="论文问答" hidden>
@@ -138,7 +219,10 @@
             <button id="chat-close" class="chat-icon-button" type="button" title="关闭" aria-label="关闭论文问答">关闭</button>
           </header>
           <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
-          <div id="chat-context" class="chat-context" hidden></div>
+          <div id="chat-context" class="chat-context" hidden>
+            <span id="chat-context-text"></span>
+            <button id="chat-remove-context" type="button" aria-label="移除引用">×</button>
+          </div>
           <form id="chat-form" class="chat-form">
             <textarea id="chat-question" rows="3" maxlength="6000" placeholder="询问这篇论文…"></textarea>
             <button id="chat-send" class="primary-button" type="submit">发送</button>
@@ -167,6 +251,7 @@
           <span class="paragraph-index"></span>
           <div class="paragraph-actions">
             <button class="ask-paragraph" type="button" title="针对本段提问">提问</button>
+            <button class="ask-paragraph annotate-paragraph" type="button" title="添加整段批注">批注</button>
             <span class="paragraph-page"></span>
           </div>
         </div>

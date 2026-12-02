@@ -8,6 +8,17 @@ const source = fs.readFileSync(path.join(__dirname, '../viewer/app.js'), 'utf8')
 const openFunction = source.slice(source.indexOf('async function openCachedPaper('),
   source.indexOf('async function downloadAndDisplayPaper('));
 
+test('library search matches mixed title and identifier terms', () => {
+  const context = vm.createContext({});
+  vm.runInContext(source.slice(source.indexOf('function filterLibraryPapers('),
+    source.indexOf('function updateLibrarySelection(')), context);
+  const expected = { title: 'Group Sequence Policy Optimization', paperId: 'arxiv:2507.18071' };
+  const papers = [expected, { title: 'Another Group Paper', name: 'other.pdf' }];
+  const matches = context.filterLibraryPapers(papers, 'GROUP 2507.18071');
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0], expected);
+});
+
 function fixture(fetch) {
   const element = () => ({ value: 'old', replaceChildren() {} });
   const context = vm.createContext({

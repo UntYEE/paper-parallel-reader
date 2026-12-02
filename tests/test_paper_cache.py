@@ -67,6 +67,27 @@ class TempDataMixin:
 
 
 class IndexDurabilityTests(TempDataMixin, unittest.TestCase):
+    def test_library_lists_cached_metadata_without_opening_pdfs(self) -> None:
+        (self.root / "known.pdf").touch()
+        (self.root / "legacy.pdf").touch()
+        (self.root / "translations" / "known.json").write_text("{}", encoding="utf-8")
+        server.upsert_paper_index(
+            "arxiv:known", pdfName="known.pdf", title="Indexed title",
+            translationName="known.json", generatorVersion="old-version",
+        )
+        with patch.object(server, "infer_title_from_pdf", side_effect=AssertionError("PDF read")), patch.object(
+            server, "load_index", wraps=server.load_index,
+        ) as load:
+            result = TestClient(app).get("/api/papers")
+        self.assertEqual(200, result.status_code)
+        load.assert_called_once()
+        known, legacy = result.json()["papers"]
+        self.assertEqual(("Indexed title", "arxiv:known"), (known["title"], known["paperId"]))
+        self.assertTrue(known["translationUrl"].endswith("/known.json"))
+        self.assertTrue(known["structureStale"])
+        self.assertEqual("legacy.pdf", legacy["name"])
+        self.assertEqual("", legacy["translationUrl"])
+
     def test_corrupt_index_recovers_from_backup(self) -> None:
         server.save_index({"papers": {"arxiv:1": {"paperId": "arxiv:1"}}})
         server.save_index({"papers": {"arxiv:1": {"paperId": "arxiv:1"}, "arxiv:2": {"paperId": "arxiv:2"}}})

@@ -1,4 +1,5 @@
 import json
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,7 @@ from backend.paper_search import (
     candidate_from_source,
     crossref_provider,
     deepseek_native_search,
+    deepseek_search_api,
     discover_papers,
     is_allowed_paper_url,
     is_preferred_paper_url,
@@ -118,6 +120,29 @@ class PaperSearchTests(unittest.TestCase):
         with patch("urllib.request.urlopen", return_value=FakeResponse(json.dumps(payload).encode(), "https://api.deepseek.com/anthropic/v1/messages")):
             with self.assertRaisesRegex(RuntimeError, "structured"):
                 deepseek_native_search("Search-R1", "secret", 6)
+
+    def test_official_search_api_handles_compact_model_names(self) -> None:
+        payload = {"results": [{"title": "Qwen2.5-VL Technical Report",
+                                "url": "https://arxiv.org/abs/2502.13923", "date": "2025-02-19"}]}
+        response = io.BytesIO(json.dumps(payload).encode())
+        response.headers = {}
+        with patch("backend.paper_search.urllib.request.build_opener") as opener:
+            opener.return_value.open.return_value = response
+            results = deepseek_search_api("qwen2.5vl", "test-key", 6)
+        request = opener.return_value.open.call_args.args[0]
+        self.assertEqual("https://api.deepseek.com/v1/tools/search", request.full_url)
+        query = json.loads(request.data)
+        self.assertIn("qwen2.5 vl", query["query"])
+        self.assertIn("site:arxiv.org", query["query"])
+        self.assertLessEqual(len(query["query"]), 128)
+        self.assertEqual("https://arxiv.org/abs/2502.13923", results[0].url)
+
+    def test_failed_pdf_probe_preserves_only_the_canonical_arxiv_open_action(self) -> None:
+        paper = SearchSource("https://arxiv.org/abs/2502.13923", "Qwen2.5-VL Technical Report")
+        with patch("backend.paper_search.verify_pdf_url", return_value=""):
+            result = candidate_from_source("qwen2.5vl", paper, 0)
+        self.assertEqual("", result.pdf_url)
+        self.assertEqual("https://arxiv.org/pdf/2502.13923", result.payload()["pdfUrl"])
 
     def test_pdf_verification_checks_type_and_magic(self) -> None:
         valid = FakeResponse(b"%PDF-1.7", "https://arxiv.org/pdf/2503.09516", "application/pdf")

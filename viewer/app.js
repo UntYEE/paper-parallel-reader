@@ -1,3 +1,5 @@
+import { createPdfReader } from "./pdf-reader.js";
+
 const DEFAULT_PDF = "https://arxiv.org/pdf/1706.03762";
 const DEFAULT_TRANSLATION = "./translations/attention-is-all-you-need.sample.json";
 const BACKEND_URL =
@@ -29,7 +31,11 @@ const paperFrame = document.querySelector("#paper-frame");
 const pdfUrlInput = document.querySelector("#pdf-url");
 const pdfFileInput = document.querySelector("#pdf-file");
 const paperSearchResults = document.querySelector("#paper-search-results");
-const cachedPaperSelect = document.querySelector("#cached-paper-select");
+const paperLibrary = document.querySelector("#paper-library");
+const libraryToggle = document.querySelector("#library-toggle");
+const librarySearch = document.querySelector("#library-search");
+const libraryList = document.querySelector("#library-list");
+const libraryCount = document.querySelector("#library-count");
 const translationUrlInput = document.querySelector("#translation-url");
 const translationFileInput = document.querySelector("#translation-file");
 const translationList = document.querySelector("#translation-list");
@@ -67,6 +73,35 @@ const chatForm = document.querySelector("#chat-form");
 const chatQuestion = document.querySelector("#chat-question");
 const chatSend = document.querySelector("#chat-send");
 const referencePopover = document.querySelector("#reference-popover");
+const selectionActions = document.querySelector("#selection-actions");
+const annotationsPanel = document.querySelector("#annotations-panel");
+const annotationList = document.querySelector("#annotation-list");
+const annotationStatus = document.querySelector("#annotation-status");
+const annotationEditor = document.querySelector("#annotation-editor");
+const annotationForm = document.querySelector("#annotation-form");
+const annotationNote = document.querySelector("#annotation-note");
+const annotationError = document.querySelector("#annotation-error");
+const annotationTranslation = document.querySelector("#annotation-translation");
+const annotationTranslationStatus = document.querySelector("#annotation-translation-status");
+const translateAnnotationButton = document.querySelector("#translate-annotation");
+const pdfReaderElement = document.querySelector("#pdf-reader");
+const pdfExternalTools = document.querySelector("#pdf-external-tools");
+let activePdfPaperId = "";
+let pdfNotesRevision = 0;
+const pdfReader = createPdfReader(pdfReaderElement, {
+  annotate(target, translate) {
+    showAnnotationEditor(target);
+    if (translate) translateAnnotation();
+  },
+  edit: showAnnotationEditor,
+  changed: refreshPdfNotes,
+});
+let selectedTranslation = null;
+let annotationPaperId = "";
+let annotationRevision = 0;
+let annotationRenderRevision = 0;
+let annotations = [];
+let annotationTarget = null;
 
 let currentData = fallbackData;
 let currentPaperSourceUrl = DEFAULT_PDF;
@@ -76,8 +111,14 @@ let currentPaperFile = null;
 let currentPaperId = "";
 let selectedChatParagraphId = "";
 let loadedChatPaperId = "";
+let chatRevision = 0;
+let selectedChatQuote = "";
+const chatDrafts = new Map();
+const pendingChats = new Set();
 let cachedPapers = [];
 let cachedSelectionRevision = 0;
+let libraryState = "loading";
+let libraryRevision = 0;
 
 function savedPdfNameFromUrl(url) {
   try {
@@ -104,11 +145,31 @@ function getParam(name, fallback) {
   return value || fallback;
 }
 
-function setPaperUrl(url, inputValue = url) {
+function setPaperUrl(url, inputValue = url, paperId = "") {
+  const previousUrl = currentPaperFrameUrl;
+  const previousPaper = activePdfPaperId;
   currentPaperSourceUrl = inputValue;
   currentPaperFrameUrl = url;
   pdfUrlInput.value = inputValue;
-  paperFrame.src = currentPaperFrameUrl;
+  const local = isBackendPaperUrl(url) || url.startsWith("blob:");
+  activePdfPaperId = local ? paperId || cachedPapers.find((paper) => paper.name === savedPdfNameFromUrl(url))?.paperId || "" : "";
+  if (!activePdfPaperId && local && !url.startsWith("blob:")) {
+    const name = savedPdfNameFromUrl(url).replace(/\.pdf$/i, "");
+    activePdfPaperId = name.startsWith("arxiv-") ? `arxiv:${name.slice(6)}` : `file:${name}`;
+  }
+  if (annotationEditor.open && annotationTarget?.pdf && annotationTarget.paperId !== activePdfPaperId) annotationEditor.close();
+  paperFrame.hidden = local;
+  pdfReaderElement.hidden = !local;
+  pdfExternalTools.hidden = local || !/^https?:/i.test(url);
+  if (local) {
+    pdfReaderElement.querySelector(".pdf-original").href = url;
+    paperFrame.removeAttribute("src");
+  } else {
+    paperFrame.src = url;
+  }
+  if (previousUrl !== url || previousPaper !== activePdfPaperId || !local) {
+    pdfReader.open(url, activePdfPaperId);
+  }
 }
 
 function setGenerateStatus(message, tone = "neutral") {
@@ -128,18 +189,23 @@ function outputNameFromPdf(name) {
 function applyPaperInfo(data) {
   if (!data?.name) return;
   const localPdfUrl = data.fileUrl ? `${BACKEND_URL}${data.fileUrl}` : data.pdfUrl;
-  setPaperUrl(localPdfUrl, data.sourceUrl || localPdfUrl);
+  setPaperUrl(localPdfUrl, data.sourceUrl || localPdfUrl, data.paperId);
   selectSavedPdf(data.name);
   if (data.title) {
     generateTitleInput.value = data.title;
   }
   generateOutputInput.value = data.outputName || outputNameFromPdf(data.name);
+  if (data.paperId && data.paperId !== currentPaperId) {
+    searchBox.value = "";
+    translationUrlInput.value = "";
+    renderTranslation({ title: data.title || data.name, paperId: data.paperId, sections: [] });
+  }
 }
 
 function selectSavedPdf(name) {
   currentSavedPdfName = name || "";
   generateSavedPdfSelect.value = currentSavedPdfName;
-  cachedPaperSelect.value = currentSavedPdfName;
+  updateLibrarySelection();
 }
 
 function pageRange(section) {
@@ -326,11 +392,15 @@ function renderMarkdownWithMath(element, source) {
 
 function inferPaperId(data = currentData) {
   if (data?.paperId) return data.paperId;
+  const cached = cachedPapers.find((paper) => paper.name === currentSavedPdfName);
+  if (cached?.paperId) return cached.paperId;
   const arxivName = currentSavedPdfName.match(/^arxiv-(.+)\.pdf$/i);
   if (arxivName) return `arxiv:${arxivName[1]}`;
   const source = `${data?.paperUrl || ""} ${currentPaperSourceUrl || ""}`;
   const arxivUrl = source.match(/arxiv\.org\/(?:pdf|abs)\/([^?#\s/]+?)(?:\.pdf)?(?:[?#\s]|$)/i);
-  return arxivUrl ? `arxiv:${arxivUrl[1]}` : "";
+  if (arxivUrl) return `arxiv:${arxivUrl[1]}`;
+  if (data?.paperUrl) return `url:${data.paperUrl}`;
+  return currentSavedPdfName ? `file:${currentSavedPdfName.replace(/\.pdf$/i, "")}` : "";
 }
 
 function chatSessionId(paperId) {
@@ -349,6 +419,10 @@ function paperApiPath(paperId) {
 
 function setPdfPage(page) {
   if (!page) return;
+  if (!pdfReaderElement.hidden) {
+    pdfReader.goTo(page);
+    return;
+  }
   const [base, rawFragment = ""] = currentPaperFrameUrl.split("#", 2);
   const fragment = new URLSearchParams(rawFragment);
   fragment.set("page", String(page));
@@ -356,7 +430,12 @@ function setPdfPage(page) {
 }
 
 function navigateToParagraph(paragraphId, page = "") {
-  const target = document.getElementById(paragraphId);
+  let target = document.getElementById(paragraphId);
+  if (!target && searchBox.value) {
+    searchBox.value = "";
+    renderTranslation(currentData);
+    target = document.getElementById(paragraphId);
+  }
   if (target) {
     if (target.matches("details")) target.open = true;
     document.querySelectorAll(".reference-target").forEach((element) => element.classList.remove("reference-target"));
@@ -365,6 +444,237 @@ function navigateToParagraph(paragraphId, page = "") {
     window.setTimeout(() => target.classList.remove("reference-target"), 2600);
   }
   setPdfPage(page);
+}
+
+function normalizedExcerpt(text) {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+async function paragraphFingerprint(text) {
+  const bytes = new TextEncoder().encode(normalizedExcerpt(text));
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function resolveAnnotation(annotation, paragraphs) {
+  const original = paragraphs.find((paragraph) => paragraph.id === annotation.paragraphId);
+  if (original && await paragraphFingerprint(original.translation) === annotation.fingerprint) return original;
+  const excerpt = normalizedExcerpt(annotation.excerpt);
+  let match = null;
+  for (const paragraph of paragraphs) {
+    if (paragraph.displayText === undefined) {
+      const node = document.createElement("div");
+      renderMarkdownWithMath(node, paragraph.translation);
+      paragraph.displayText = paragraphVisibleText(node);
+    }
+    const first = paragraph.displayText.indexOf(excerpt);
+    if (first < 0) continue;
+    if (match || first !== paragraph.displayText.lastIndexOf(excerpt)) return null;
+    match = paragraph;
+  }
+  return match;
+}
+
+async function annotationRequest(paperId, suffix = "", method = "GET", body) {
+  const response = await fetch(`${paperApiPath(paperId)}${suffix}`, {
+    method,
+    cache: "no-store",
+    ...(body ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {})
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : `HTTP ${response.status}`);
+  return data;
+}
+
+async function refreshPdfNotes(paperId) {
+  const revision = ++pdfNotesRevision;
+  if (!paperId) return;
+  try {
+    const data = await annotationRequest(paperId, "/annotations");
+    if (revision === pdfNotesRevision) {
+      pdfReader.setNotes(paperId, data.annotations);
+      if (paperId === annotationPaperId) renderAnnotations();
+    }
+  } catch {
+    if (revision === pdfNotesRevision && paperId === activePdfPaperId) {
+      pdfReaderElement.querySelector(".pdf-note-status").textContent = "高亮载入失败";
+    }
+  }
+}
+
+async function loadAnnotations(paperId) {
+  const revision = ++annotationRevision;
+  annotationStatus.textContent = "正在载入批注…";
+  try {
+    const data = await annotationRequest(paperId, "/annotations");
+    if (revision !== annotationRevision) return;
+    annotations = data.annotations;
+    annotationStatus.textContent = annotations.length ? "" : "还没有批注";
+    renderAnnotations();
+  } catch (error) {
+    if (revision === annotationRevision) annotationStatus.textContent = `载入失败：${error.message}`;
+  }
+}
+
+function updateAnnotationPanel(paperId) {
+  annotationsPanel.hidden = !paperId;
+  if (annotationPaperId === paperId) return;
+  annotationPaperId = paperId;
+  ++annotationRevision;
+  ++annotationRenderRevision;
+  annotations = [];
+  annotationList.replaceChildren();
+  if (annotationEditor.open) annotationEditor.close();
+  if (paperId) loadAnnotations(paperId);
+}
+
+async function renderAnnotations() {
+  const revision = ++annotationRenderRevision;
+  document.querySelector("#annotation-count").textContent = annotations.length || "";
+  if (!annotationsPanel.open) return;
+  const paragraphs = normalizeSections(currentData).flatMap((section) => section.paragraphs);
+  const items = await Promise.all(annotations.map(async (annotation) => {
+    const button = (label, action) => {
+      const element = document.createElement("button");
+      element.type = "button";
+      element.textContent = label;
+      element.addEventListener("click", action);
+      return element;
+    };
+    const pdf = annotation.pdf;
+    const target = pdf ? null : await resolveAnnotation(annotation, paragraphs);
+    const canJumpPdf = pdf && pdfReader.matches(annotationPaperId, annotation);
+    const item = document.createElement("div");
+    item.className = "annotation-item";
+    const note = document.createElement("p");
+    note.textContent = annotation.note;
+    const excerpt = document.createElement("blockquote");
+    excerpt.textContent = annotation.excerpt;
+    const location = document.createElement("small");
+    location.textContent = [pdf ? "PDF" : "", target || canJumpPdf ? "" : (pdf ? "原 PDF 未载入或版本不同" : "定位失效"), annotation.section, annotation.page ? `p. ${annotation.page}` : ""].filter(Boolean).join(" · ");
+    const actions = document.createElement("div");
+    actions.className = "annotation-actions";
+    if (target) actions.append(button("跳转", () => navigateToParagraph(target.id, target.page)));
+    if (canJumpPdf) actions.append(button("跳到高亮", () => pdfReader.goTo(annotation.page)));
+    actions.append(button("编辑", () => showAnnotationEditor({ paperId: currentPaperId, ...annotation })),
+      button("删除", async () => {
+        const paperId = currentPaperId;
+        if (!window.confirm("删除这条批注？")) return;
+        try {
+          await annotationRequest(paperId, `/annotations/${annotation.id}`, "DELETE");
+          if (paperId === currentPaperId) loadAnnotations(paperId);
+          if (paperId === activePdfPaperId) refreshPdfNotes(paperId);
+        } catch (error) {
+          if (paperId === currentPaperId) annotationStatus.textContent = `删除失败：${error.message}`;
+        }
+      }));
+    item.append(location, excerpt);
+    if (pdf?.translation) {
+      const translated = document.createElement("p");
+      translated.textContent = pdf.translation;
+      item.append(translated);
+    }
+    item.append(note, actions);
+    return item;
+  }));
+  if (revision === annotationRenderRevision) annotationList.replaceChildren(...items);
+}
+
+function paragraphVisibleText(node) {
+  const copy = node.cloneNode(true);
+  copy.querySelectorAll(".katex-mathml").forEach((element) => element.remove());
+  copy.querySelectorAll("p, li, br, pre, blockquote").forEach((element) => element.after(" "));
+  return normalizedExcerpt(copy.textContent);
+}
+
+function showAnnotationEditor(target) {
+  if (annotationEditor.open) return;
+  selectionActions.hidden = true;
+  annotationTarget = target;
+  document.querySelector("#annotation-excerpt").textContent = target.excerpt;
+  annotationNote.value = target.note || "";
+  annotationNote.required = !target.pdf;
+  document.querySelector("#annotation-title").textContent = target.pdf ? `PDF 批注 · 第 ${target.page} 页` : "段落批注";
+  document.querySelector("#pdf-annotation-fields").hidden = !target.pdf;
+  annotationTranslation.value = target.pdf?.translation || "";
+  annotationTranslationStatus.textContent = "";
+  translateAnnotationButton.disabled = false;
+  for (const swatch of annotationForm.elements.namedItem("highlight-color")) {
+    swatch.checked = swatch.value === (target.pdf?.color || "yellow");
+  }
+  annotationError.textContent = "";
+  annotationEditor.showModal();
+  annotationNote.focus();
+}
+
+async function translateAnnotation() {
+  const target = annotationTarget;
+  if (!target?.pdf || !annotationEditor.open || translateAnnotationButton.disabled) return;
+  translateAnnotationButton.disabled = true;
+  annotationTranslationStatus.textContent = "正在翻译…";
+  try {
+    const response = await fetch(`${BACKEND_URL}/api/translate-excerpt`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: target.excerpt })
+    });
+    const data = await response.json();
+    if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : `HTTP ${response.status}`);
+    if (annotationTarget === target && annotationEditor.open) {
+      annotationTranslation.value = data.translation;
+      annotationTranslationStatus.textContent = "";
+    }
+  } catch (error) {
+    if (annotationTarget === target && annotationEditor.open) annotationTranslationStatus.textContent = error.message;
+  } finally {
+    if (annotationTarget === target) translateAnnotationButton.disabled = false;
+  }
+}
+
+function openAnnotationEditor(element, selection) {
+  const paperId = currentPaperId;
+  const section = element.closest(".translation-section");
+  const paragraph = normalizeSections(currentData)
+    .find((item) => item.id === section?.id)?.paragraphs.find((item) => item.id === element.id);
+  const excerpt = normalizedExcerpt(selection).slice(0, 1000);
+  if (!paperId || !paragraph || !excerpt) {
+    showAnnotationEditor({ excerpt });
+    annotationError.textContent = !paperId ? "请先载入对应的论文 PDF，再保存批注。" : "此段没有可批注的译文。";
+    return;
+  }
+  showAnnotationEditor({
+    paperId, paragraphId: paragraph.id, excerpt, paragraphText: paragraph.translation,
+    page: Number(paragraph.page) || null,
+    section: section.querySelector(".section-title").textContent.trim().slice(0, 500)
+  });
+}
+
+function selectedParagraphText() {
+  const selection = window.getSelection();
+  const paragraphText = (node) => (node?.nodeType === 1 ? node : node?.parentElement)?.closest(".paragraph-translation");
+  const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
+  const start = paragraphText(range?.startContainer);
+  const excerpt = normalizedExcerpt(selection?.toString() || "").slice(0, 1000);
+  if (!excerpt || !start || !translationList.contains(start) || start !== paragraphText(range?.endContainer)) return null;
+  return { paragraph: start.closest(".paragraph"), excerpt, range };
+}
+
+function updateSelectionActions() {
+  const target = selectedParagraphText();
+  if (!currentPaperId || !target || annotationEditor.open) {
+    selectionActions.hidden = true;
+    selectedTranslation = null;
+    return;
+  }
+  const rect = target.range.getBoundingClientRect();
+  if (rect.bottom < 0 || rect.top > window.innerHeight) {
+    selectionActions.hidden = true;
+    return;
+  }
+  selectedTranslation = target;
+  selectionActions.hidden = false;
+  selectionActions.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - selectionActions.offsetWidth - 8))}px`;
+  const above = rect.top - selectionActions.offsetHeight - 8;
+  selectionActions.style.top = `${above >= 8 ? above : Math.min(rect.bottom + 8, window.innerHeight - selectionActions.offsetHeight - 8)}px`;
 }
 
 function structuredKindLabel(kind) {
@@ -493,12 +803,17 @@ function renderChatMessage(message) {
   chatMessages.scrollTop = chatMessages.scrollHeight;
 }
 
-function openChat(paragraphId = "") {
+function setChatContext(paragraphId = "", quote = "") {
+  selectedChatParagraphId = paragraphId;
+  selectedChatQuote = quote;
+  chatContext.hidden = !paragraphId && !quote;
+  chatContext.querySelector("#chat-context-text").textContent = quote || (paragraphId ? `引用段落：${paragraphId}` : "");
+}
+
+function openChat(paragraphId, quote = "") {
   chatDrawer.hidden = false;
   chatToggle.setAttribute("aria-expanded", "true");
-  selectedChatParagraphId = paragraphId;
-  chatContext.hidden = !paragraphId;
-  chatContext.textContent = paragraphId ? `当前问题将优先检索段落：${paragraphId}` : "";
+  if (paragraphId) setChatContext(paragraphId, quote);
   chatQuestion.focus();
 }
 
@@ -508,29 +823,50 @@ function closeChat() {
 }
 
 async function prepareChat(force = false) {
-  currentPaperId = inferPaperId();
-  if (!currentPaperId) {
+  const paperId = currentPaperId;
+  if (!force && loadedChatPaperId === paperId) return;
+  if (loadedChatPaperId !== paperId) {
+    if (loadedChatPaperId) {
+      chatDrafts.set(loadedChatPaperId, {
+        question: chatQuestion.value, paragraphId: selectedChatParagraphId, quote: selectedChatQuote
+      });
+    }
+    const draft = chatDrafts.get(paperId);
+    chatQuestion.value = draft?.question || "";
+    setChatContext(draft?.paragraphId, draft?.quote);
+  }
+  loadedChatPaperId = paperId;
+  const revision = ++chatRevision;
+  chatMessages.replaceChildren();
+  chatSend.disabled = true;
+  chatClear.disabled = true;
+  if (!paperId) {
     chatStatus.textContent = "当前译文缺少论文 ID";
-    chatSend.disabled = true;
     return;
   }
-  if (!force && loadedChatPaperId === currentPaperId) return;
-  loadedChatPaperId = currentPaperId;
-  chatMessages.innerHTML = "";
-  chatSend.disabled = true;
+  if (pendingChats.has(paperId)) {
+    chatStatus.textContent = "问题正在处理中…";
+    return;
+  }
   chatStatus.textContent = "检查本地索引…";
   try {
-    const statusResponse = await fetch(`${paperApiPath(currentPaperId)}/qa-status`, { cache: "no-store" });
+    const statusResponse = await fetch(`${paperApiPath(paperId)}/qa-status`, { cache: "no-store" });
     const statusData = await statusResponse.json().catch(() => ({}));
+    if (revision !== chatRevision) return;
     if (!statusResponse.ok) throw new Error(statusData.detail || `HTTP ${statusResponse.status}`);
     chatStatus.textContent = statusData.ready ? `索引就绪 · ${statusData.chunks} 段` : "首次提问时建立索引";
-    const historyResponse = await fetch(`${paperApiPath(currentPaperId)}/chat/${encodeURIComponent(chatSessionId(currentPaperId))}`, { cache: "no-store" });
+    const historyResponse = await fetch(`${paperApiPath(paperId)}/chat/${encodeURIComponent(chatSessionId(paperId))}`, { cache: "no-store" });
     const historyData = await historyResponse.json().catch(() => ({}));
-    if (historyResponse.ok) (historyData.messages || []).forEach(renderChatMessage);
-    chatSend.disabled = false;
+    if (revision !== chatRevision) return;
+    if (!historyResponse.ok) throw new Error(historyData.detail || `HTTP ${historyResponse.status}`);
+    (historyData.messages || []).forEach(renderChatMessage);
   } catch (error) {
-    chatStatus.textContent = error.message;
-    chatSend.disabled = false;
+    if (revision === chatRevision) chatStatus.textContent = error.message;
+  } finally {
+    if (revision === chatRevision) {
+      chatSend.disabled = false;
+      chatClear.disabled = false;
+    }
   }
 }
 
@@ -550,6 +886,9 @@ function renderTranslation(data, query = "") {
   paperMeta.textContent = `${title}${coverage}`;
   translationList.innerHTML = "";
   currentPaperId = inferPaperId(data);
+  selectionActions.hidden = true;
+  updateAnnotationPanel(currentPaperId);
+  prepareChat();
 
   if (!sections.length) {
     const empty = document.createElement("p");
@@ -581,6 +920,15 @@ function renderTranslation(data, query = "") {
       renderMarkdownWithMath(paragraphNode.querySelector(".paragraph-translation"), paragraph.translation);
       paragraphNode.querySelector(".paragraph-note").textContent = paragraph.note;
       paragraphNode.querySelector(".ask-paragraph").addEventListener("click", () => openChat(paragraph.id));
+      paragraphNode.querySelector(".annotate-paragraph").addEventListener("click", () => {
+        const selection = selectedParagraphText();
+        const text = selection?.paragraph === paragraphElement ? selection.excerpt :
+          paragraphElement.querySelector(".paragraph-translation").innerText;
+        openAnnotationEditor(paragraphElement, text);
+      });
+      paragraphNode.querySelector(".annotate-paragraph").addEventListener("pointerdown", (event) => {
+        if (selectedParagraphText()?.paragraph === paragraphElement) event.preventDefault();
+      });
       paragraphsElement.append(paragraphNode);
       (assetsByParagraph.get(paragraph.id) || []).forEach((asset) => {
         paragraphsElement.append(createStructuredAsset(asset));
@@ -589,7 +937,7 @@ function renderTranslation(data, query = "") {
 
     translationList.append(sectionNode);
   });
-  prepareChat().catch((error) => { chatStatus.textContent = error.message; });
+  renderAnnotations();
 }
 
 async function loadTranslation(url) {
@@ -617,18 +965,86 @@ async function checkBackend() {
   }
 }
 
+function filterLibraryPapers(papers, query) {
+  const terms = query.toLowerCase().trim().split(/\s+/).filter(Boolean);
+  return papers.filter((paper) => {
+    const text = [paper.title, paper.name, paper.paperId, paper.sourceUrl].join(" ").toLowerCase();
+    return terms.every((term) => text.includes(term));
+  });
+}
+
+function updateLibrarySelection() {
+  libraryList.querySelectorAll("[data-paper-name]").forEach((button) => {
+    if (button.dataset.paperName === currentSavedPdfName) button.setAttribute("aria-current", "true");
+    else button.removeAttribute("aria-current");
+  });
+  deleteCachedPaperButton.disabled = !cachedPapers.some((paper) => paper.name === currentSavedPdfName);
+}
+
+function renderLibrary() {
+  const visible = filterLibraryPapers(cachedPapers, librarySearch.value);
+  libraryCount.textContent = libraryState === "ready" ? `${visible.length} / ${cachedPapers.length}` : "";
+  libraryList.replaceChildren();
+  if (!visible.length) {
+    const status = document.createElement("p");
+    status.className = "library-empty";
+    status.setAttribute("role", "status");
+    status.textContent = libraryState === "loading" ? "正在载入…" :
+      libraryState === "error" ? "论文库读取失败，请刷新重试。" :
+      cachedPapers.length ? "没有匹配的论文" : "暂无已缓存论文";
+    libraryList.append(status);
+  }
+  for (const [label, translated] of [["已有译文", true], ["仅 PDF", false]]) {
+    const papers = visible.filter((paper) => Boolean(paper.translationUrl) === translated);
+    if (!papers.length) continue;
+    const group = document.createElement("section");
+    group.className = "library-group";
+    const heading = document.createElement("h3");
+    heading.textContent = `${label} · ${papers.length}`;
+    group.append(heading);
+    for (const paper of papers) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "library-paper";
+      row.dataset.paperName = paper.name;
+      row.title = paper.title || paper.name;
+      const title = document.createElement("span");
+      title.textContent = paper.title || paper.name;
+      const meta = document.createElement("small");
+      meta.textContent = [paper.paperId?.startsWith("arxiv:") ? paper.paperId.slice(6) : "", paper.structureStale ? "结构可更新" : ""].filter(Boolean).join(" · ");
+      row.append(title);
+      if (meta.textContent) row.append(meta);
+      row.addEventListener("click", () => {
+        if (window.matchMedia("(max-width: 980px)").matches) {
+          setLibraryOpen(false);
+          libraryToggle.focus();
+        }
+        openCachedPaper(paper.name);
+      });
+      group.append(row);
+    }
+    libraryList.append(group);
+  }
+  updateLibrarySelection();
+}
+
+function setLibraryOpen(open, remember = false) {
+  paperLibrary.hidden = !open;
+  libraryToggle.setAttribute("aria-expanded", String(open));
+  libraryToggle.setAttribute("aria-pressed", String(open));
+  if (remember) localStorage.setItem("paper-reader:library-open", open ? "1" : "0");
+}
+
 async function refreshDownloadedPapers(selectedName = null) {
+  const revision = ++libraryRevision;
   try {
     const response = await fetch(`${BACKEND_URL}/api/papers`, { cache: "no-store" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
+    if (revision !== libraryRevision) return;
     const papers = Array.isArray(data.papers) ? data.papers : [];
     cachedPapers = papers;
-    cachedPaperSelect.replaceChildren();
-    const cachePlaceholder = document.createElement("option");
-    cachePlaceholder.value = "";
-    cachePlaceholder.textContent = papers.length ? `已缓存论文（${papers.length}）` : "暂无已缓存论文";
-    cachedPaperSelect.append(cachePlaceholder);
+    libraryState = "ready";
     generateSavedPdfSelect.innerHTML = "";
 
     const emptyOption = document.createElement("option");
@@ -646,14 +1062,15 @@ async function refreshDownloadedPapers(selectedName = null) {
       option.dataset.pdfUrl = paper.pdfUrl || "";
       option.dataset.translationUrl = paper.translationUrl || "";
       generateSavedPdfSelect.append(option);
-      cachedPaperSelect.append(option.cloneNode(true));
     });
 
     const preferredName = selectedName === null ? currentSavedPdfName : selectedName;
     selectSavedPdf(preferredName && papers.some((paper) => paper.name === preferredName) ? preferredName : "");
+    renderLibrary();
   } catch {
-    generateSavedPdfSelect.innerHTML = '<option value="">Backend offline</option>';
-    cachedPaperSelect.innerHTML = '<option value="">缓存读取失败，点击重试</option>';
+    if (revision !== libraryRevision) return;
+    libraryState = "error";
+    renderLibrary();
   }
 }
 
@@ -666,7 +1083,7 @@ function formatBytes(bytes) {
 }
 
 async function refreshStorageUsage() {
-  if (!storageUsage) return;
+  if (!storageUsage?.closest("details")?.open) return;
   try {
     const response = await fetch(`${BACKEND_URL}/api/storage`, { cache: "no-store" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
@@ -681,7 +1098,7 @@ async function refreshStorageUsage() {
 }
 
 async function deleteCachedPaper() {
-  const paper = cachedPapers.find((item) => item.name === cachedPaperSelect.value);
+  const paper = cachedPapers.find((item) => item.name === currentSavedPdfName);
   if (!paper) {
     setGenerateStatus("先在“已缓存论文”里选择一篇论文", "warn");
     return;
@@ -715,11 +1132,6 @@ async function openCachedPaper(name) {
   generatePdfInput.value = "";
   pdfFileInput.value = "";
   searchBox.value = "";
-  closeChat();
-  selectedChatParagraphId = "";
-  loadedChatPaperId = "";
-  chatSend.disabled = true;
-  chatMessages.replaceChildren();
     applyPaperInfo(paper);
     renderTranslation({ title: paper.title || paper.name, paperId: paper.paperId,
       paperUrl: paper.sourceUrl, sections: [] });
@@ -834,7 +1246,10 @@ function renderPaperSearchResults(data) {
   if (!results.length) {
     const empty = document.createElement("p");
     empty.className = "paper-search-empty";
-    empty.textContent = "未检索到可用论文，请手动输入 PDF 链接或上传文件。";
+    const unavailable = Object.keys(data.providerErrors || {}).length;
+    empty.textContent = unavailable
+      ? `未找到匹配论文（${unavailable} 个检索源查询失败）。可重试、输入 arXiv ID 或 PDF 链接。`
+      : "未找到匹配论文。可试试完整标题、arXiv ID 或 PDF 链接。";
     paperSearchResults.append(empty);
     paperSearchResults.hidden = false;
     return;
@@ -1028,8 +1443,8 @@ generatorForm.addEventListener("submit", async (event) => {
     setGenerateStatus(data.cached ? "Loaded cached translation JSON" : resultSummary, unresolved ? "warn" : "ok");
     const generatedPdfUrl = data.file_url ? `${BACKEND_URL}${data.file_url}` : data.pdf_url;
     if (generatedPdfUrl) {
-      setPaperUrl(generatedPdfUrl, paperUrl);
       await refreshDownloadedPapers(data.pdf_name || (pdfFile ? pdfFile.name : savedPdf));
+      setPaperUrl(generatedPdfUrl, paperUrl);
     }
     await refreshStorageUsage();
     loadTranslation(translationUrl);
@@ -1082,8 +1497,19 @@ generateSavedPdfSelect.addEventListener("change", () => {
   if (generateSavedPdfSelect.value) openCachedPaper(generateSavedPdfSelect.value);
   else selectSavedPdf("");
 });
-cachedPaperSelect.addEventListener("change", () => openCachedPaper(cachedPaperSelect.value));
-cachedPaperSelect.addEventListener("focus", () => refreshDownloadedPapers());
+const libraryPreference = localStorage.getItem("paper-reader:library-open");
+setLibraryOpen(libraryPreference === null ? !window.matchMedia("(max-width: 1100px)").matches : libraryPreference === "1");
+renderLibrary();
+libraryToggle.addEventListener("click", () => {
+  setLibraryOpen(paperLibrary.hidden, true);
+  if (!paperLibrary.hidden) librarySearch.focus();
+});
+document.querySelector("#library-collapse").addEventListener("click", () => {
+  setLibraryOpen(false, true);
+  libraryToggle.focus();
+});
+librarySearch.addEventListener("input", renderLibrary);
+document.querySelector("#library-refresh").addEventListener("click", () => refreshDownloadedPapers());
 deleteCachedPaperButton.addEventListener("click", () => {
   deleteCachedPaper();
 });
@@ -1131,52 +1557,160 @@ themeToggle.addEventListener("click", () => {
 });
 
 translationList.addEventListener("click", handleReferenceLink);
+document.addEventListener("selectionchange", updateSelectionActions);
+translationList.addEventListener("scroll", updateSelectionActions, { passive: true });
+window.addEventListener("resize", updateSelectionActions);
+selectionActions.addEventListener("pointerdown", (event) => event.preventDefault());
+selectionActions.addEventListener("click", (event) => {
+  const target = selectedTranslation;
+  if (!target?.paragraph.isConnected) return;
+  selectionActions.hidden = true;
+  window.getSelection()?.removeAllRanges();
+  if (event.target.id === "quote-selection") openChat(target.paragraph.id, target.excerpt);
+  if (event.target.id === "annotate-selection") openAnnotationEditor(target.paragraph, target.excerpt);
+});
+annotationsPanel.addEventListener("toggle", renderAnnotations);
+translateAnnotationButton.addEventListener("click", translateAnnotation);
+document.querySelector("#pdf-enable-annotations").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  const status = document.querySelector("#pdf-external-status");
+  button.disabled = true;
+  status.textContent = "正在载入…";
+  try {
+    await downloadAndDisplayPaper(currentPaperFrameUrl);
+    status.textContent = "";
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+document.querySelector("#annotation-cancel").addEventListener("click", () => annotationEditor.close());
+annotationForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const { paperId, id, paragraphText, pdf, ...anchor } = annotationTarget;
+  if (!paperId || !anchor.excerpt) return;
+  const note = annotationNote.value.trim();
+  if (!note && !pdf) {
+    annotationError.textContent = "请输入批注内容";
+    return;
+  }
+  const save = annotationForm.querySelector('[type="submit"]');
+  if (save.disabled) return;
+  const target = annotationTarget;
+  save.disabled = true;
+  try {
+    let body;
+    if (pdf) {
+      body = { note, color: annotationForm.elements.namedItem("highlight-color").value,
+        translation: annotationTranslation.value.trim() };
+      if (!id) Object.assign(body, { page: anchor.page, excerpt: anchor.excerpt,
+        anchor: { document: pdf.document, rects: pdf.rects } });
+    } else {
+      body = id ? { note } : { ...anchor, note, fingerprint: await paragraphFingerprint(paragraphText) };
+    }
+    if (annotationTarget !== target || !annotationEditor.open ||
+        paperId !== (pdf ? activePdfPaperId : currentPaperId)) return;
+    const resource = pdf ? "/pdf-notes" : "/annotations";
+    await annotationRequest(paperId, id ? `${resource}/${id}` : resource, id ? "PATCH" : "POST", body);
+    if (annotationTarget === target) annotationEditor.close();
+    if (paperId === currentPaperId) {
+      annotationsPanel.open = true;
+      loadAnnotations(paperId);
+    }
+    if (paperId === activePdfPaperId) refreshPdfNotes(paperId);
+  } catch (error) {
+    if (annotationTarget === target) annotationError.textContent = `保存失败：${error.message}`;
+  } finally {
+    save.disabled = false;
+  }
+});
 chatMessages.addEventListener("click", handleReferenceLink);
+document.querySelector("#chat-remove-context").addEventListener("click", () => {
+  setChatContext();
+  chatQuestion.focus();
+});
 chatToggle.addEventListener("click", () => {
   if (chatDrawer.hidden) openChat();
   else closeChat();
 });
 chatClose.addEventListener("click", closeChat);
 chatClear.addEventListener("click", async () => {
-  if (!currentPaperId) return;
-  const sessionId = chatSessionId(currentPaperId);
+  const paperId = currentPaperId;
+  if (!paperId || chatClear.disabled) return;
+  const revision = chatRevision;
+  chatClear.disabled = true;
+  chatSend.disabled = true;
   try {
-    const response = await fetch(`${paperApiPath(currentPaperId)}/chat/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+    const response = await fetch(`${paperApiPath(paperId)}/chat/${encodeURIComponent(chatSessionId(paperId))}`, { method: "DELETE" });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (revision !== chatRevision) return;
     chatMessages.innerHTML = "";
     chatStatus.textContent = "对话已清空";
   } catch (error) {
-    chatStatus.textContent = `清空失败：${error.message}`;
+    if (revision === chatRevision) chatStatus.textContent = `清空失败：${error.message}`;
+  } finally {
+    if (revision === chatRevision) {
+      chatSend.disabled = false;
+      chatClear.disabled = false;
+    }
   }
 });
 chatForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const question = chatQuestion.value.trim();
-  if (!question || !currentPaperId) return;
-  renderChatMessage({ role: "user", content: question });
-  chatQuestion.value = "";
+  const paperId = currentPaperId;
+  if (!question || !paperId || chatSend.disabled || pendingChats.has(paperId)) return;
+  const revision = chatRevision;
+  const draft = { question: chatQuestion.value, paragraphId: selectedChatParagraphId, quote: selectedChatQuote };
+  pendingChats.add(paperId);
   chatSend.disabled = true;
+  chatClear.disabled = true;
   chatStatus.textContent = "检索并核对证据…";
   try {
-    const response = await fetch(`${paperApiPath(currentPaperId)}/chat`, {
+    const response = await fetch(`${paperApiPath(paperId)}/chat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        sessionId: chatSessionId(currentPaperId),
+        sessionId: chatSessionId(paperId),
         question,
-        selectedParagraphId: selectedChatParagraphId || null,
+        selectedParagraphId: draft.paragraphId || null,
+        selectedQuote: draft.quote || null,
         historyLimit: 8
       })
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.ok) throw new Error(data.detail || `HTTP ${response.status}`);
-    renderChatMessage({ role: "assistant", content: data.answerMarkdown, citations: data.citations || [] });
-    chatStatus.textContent = data.insufficientEvidence ? "论文证据不足" : `已核对 ${data.citations?.length || 0} 条证据`;
+    if (paperId === currentPaperId) {
+      if (chatQuestion.value === draft.question) chatQuestion.value = "";
+      if (selectedChatParagraphId === draft.paragraphId && selectedChatQuote === draft.quote) setChatContext();
+      if (revision === chatRevision) {
+        renderChatMessage({ role: "user", content: question });
+        renderChatMessage({ role: "assistant", content: data.answerMarkdown, citations: data.citations || [] });
+      }
+      chatStatus.textContent = data.insufficientEvidence ? "论文证据不足" : `已核对 ${data.citations?.length || 0} 条证据`;
+    } else {
+      const saved = chatDrafts.get(paperId);
+      if (saved?.question === draft.question) saved.question = "";
+      if (saved && saved.paragraphId === draft.paragraphId && saved.quote === draft.quote) {
+        saved.paragraphId = "";
+        saved.quote = "";
+      }
+    }
   } catch (error) {
-    renderChatMessage({ role: "assistant", content: `问答失败：${error.message}`, citations: [] });
-    chatStatus.textContent = "问答失败";
+    if (paperId === currentPaperId) chatStatus.textContent = `问答失败：${error.message}`;
   } finally {
-    chatSend.disabled = false;
+    pendingChats.delete(paperId);
+    if (paperId === currentPaperId) {
+      if (revision !== chatRevision) {
+        const result = chatStatus.textContent;
+        await prepareChat(true);
+        if (paperId === currentPaperId) chatStatus.textContent = result;
+      } else {
+        chatSend.disabled = false;
+        chatClear.disabled = false;
+      }
+    }
   }
 });
 
@@ -1194,8 +1728,8 @@ compactToggle.setAttribute("aria-pressed", String(initialCompact));
 themeToggle.setAttribute("aria-pressed", String(initialDark));
 themeToggle.textContent = initialDark ? "浅色" : "深色";
 
+storageUsage.closest("details").addEventListener("toggle", refreshStorageUsage);
+refreshDownloadedPapers();
 setPaperUrl(getParam("pdf", DEFAULT_PDF));
 loadTranslation(getParam("translation", DEFAULT_TRANSLATION));
 checkBackend();
-refreshDownloadedPapers();
-refreshStorageUsage();

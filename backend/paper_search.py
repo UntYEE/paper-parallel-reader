@@ -7,16 +7,18 @@ import json
 import os
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ElementTree
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from backend.local_security import ValidatingRedirectHandler, validate_remote_url
+from backend.local_security import ValidatingRedirectHandler, read_limited, validate_remote_url
 from backend.search_cache import DEFAULT_TTL_HOURS, load as load_search_cache, save as save_search_cache
 
 
@@ -108,6 +110,13 @@ class PaperCandidate:
 
     def payload(self) -> dict[str, Any]:
         data = asdict(self)
+        arxiv_id = self.id.removeprefix("arxiv:")
+        pdf_url = self.pdf_url
+        # The canonical arXiv route is known from the ID. A transient range probe must
+        # not hide it; the download endpoint still checks redirects and the PDF header.
+        if (not pdf_url and self.id.startswith("arxiv:") and ARXIV_ID_RE.fullmatch(arxiv_id)
+                and self.landing_url == f"https://arxiv.org/abs/{arxiv_id}"):
+            pdf_url = f"https://arxiv.org/pdf/{arxiv_id}"
         return {
             "id": data["id"],
             "title": data["title"],
@@ -116,7 +125,7 @@ class PaperCandidate:
             "venue": data["venue"],
             "source": data["source"],
             "landingUrl": data["landing_url"],
-            "pdfUrl": data["pdf_url"],
+            "pdfUrl": pdf_url,
             "score": round(data["score"], 4),
             "cachedName": data["cached_name"],
         }
@@ -299,6 +308,38 @@ def deepseek_native_search(query: str, api_key: str, limit: int) -> list[SearchS
     return extract_deepseek_sources(payload)[: max(limit * 2, limit)]
 
 
+class NoSearchRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def deepseek_search_api(query: str, api_key: str, limit: int) -> list[SearchSource]:
+    # Compact model names such as Qwen2.5VL often appear with a separator in paper titles.
+    terms = re.sub(r"(?<=\d)(?=[A-Za-z]{2,}\b)", " ", query.strip())
+    sites = " site:arxiv.org OR site:openreview.net OR site:aclanthology.org OR site:acm.org OR site:ieee.org"
+    scoped = f"({terms}){sites}"
+    search_query = scoped if len(scoped) <= 128 else terms[:128]
+    request = urllib.request.Request(
+        "https://api.deepseek.com/v1/tools/search",
+        data=json.dumps({"query": search_query, "ori_question": query.strip()[:128],
+                         "count": min(20, max(6, limit * 2))}).encode("utf-8"),
+        headers={"Authorization": f"Bearer {api_key.strip()}", "Content-Type": "application/json"},
+    )
+    try:
+        opener = urllib.request.build_opener(NoSearchRedirect())
+        with opener.open(request, timeout=max(3, env_int("PAPER_SEARCH_API_TIMEOUT", 20))) as response:
+            payload = json.loads(read_limited(response, 2 * 1024 * 1024))
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(f"DeepSeek Search API returned HTTP {error.code}.") from None
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, list):
+        raise RuntimeError("DeepSeek Search API returned an invalid result.")
+    return [
+        SearchSource(item["url"], str(item.get("title") or ""), str(item.get("date") or ""), str(item.get("snippet") or ""))
+        for item in results if isinstance(item, dict) and isinstance(item.get("url"), str) and item["url"]
+    ][:min(20, max(6, limit * 2))]
+
+
 def is_preferred_paper_url(url: str) -> bool:
     """True for well-known scholarly hosts; preferred when ranking duplicates."""
     try:
@@ -443,7 +484,10 @@ def contact_email() -> str:
 
 
 def candidate_from_source(query: str, source: SearchSource, rank: int) -> PaperCandidate | None:
-    raw_url = clean_url(source.url)
+    try:
+        raw_url = clean_url(source.url)
+    except ValueError:
+        return None
     arxiv_id = arxiv_id_from_result_url(raw_url)
     if not arxiv_id and not is_allowed_paper_url(raw_url):
         return None
@@ -463,6 +507,7 @@ def candidate_from_source(query: str, source: SearchSource, rank: int) -> PaperC
     venue = hostname
 
     if arxiv_id:
+        title = re.sub(r"\s+-\s+License:\s+arXiv$", "", title, flags=re.IGNORECASE)
         paper_id = f"arxiv:{arxiv_id}"
         landing_url = f"https://arxiv.org/abs/{arxiv_id}"
         pdf_url = f"https://arxiv.org/pdf/{arxiv_id}"
@@ -910,7 +955,7 @@ def discover_papers(
     records: Iterable[dict[str, Any]],
     limit: int = 6,
     api_key: str = "",
-    searcher: Callable[[str, str, int], list[SearchSource]] = deepseek_native_search,
+    searcher: Callable[[str, str, int], list[SearchSource]] = deepseek_search_api,
     providers: Iterable[Callable[[str, int], ProviderResult]] | None = None,
     cache_path: Path | None = None,
     use_cache: bool = True,
@@ -949,17 +994,21 @@ def discover_papers(
     errors: dict[str, str] = {}
     used: list[str] = []
 
-    provider_candidates, provider_errors, provider_used = run_providers(query, limit, active_providers)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        academic = pool.submit(run_providers, query, limit, active_providers)
+        web = pool.submit(searcher, query, api_key, limit) if api_key.strip() else None
+        sources = []
+        if web is not None:
+            try:
+                sources = list(web.result())
+            except Exception as error:  # noqa: BLE001 - academic lookups remain available.
+                errors["DeepSeek Web Search"] = str(error)[:240]
+        provider_candidates, provider_errors, provider_used = academic.result()
     candidates.extend(provider_candidates)
     errors.update(provider_errors)
     used.extend(provider_used)
 
     if api_key.strip():
-        try:
-            sources = list(searcher(query, api_key, limit))
-        except Exception as error:  # noqa: BLE001 - APIs remain useful when the LLM fails.
-            errors["DeepSeek Web Search"] = str(error)[:240]
-            sources = []
         llm_hits = 0
         for rank, source in enumerate(sources):
             candidate = candidate_from_source(query, source, rank)
